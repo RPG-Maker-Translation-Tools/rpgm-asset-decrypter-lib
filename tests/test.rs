@@ -1,4 +1,6 @@
-use rpgm_asset_decrypter_lib::{Decrypter, FileType, RPGM_HEADER};
+#[cfg(feature = "alloc")]
+use rpgm_asset_decrypter_lib::decrypt;
+use rpgm_asset_decrypter_lib::{DEFAULT_KEY, Decrypter, FileType, RPGM_HEADER, decrypt_in_place, validate_content};
 use std::fs::read;
 
 fn is_valid_ogg(buf: &[u8]) -> bool {
@@ -17,7 +19,12 @@ struct TestCase<'a> {
     path: &'a str,
     file_type: FileType,
     validator: fn(&[u8]) -> bool,
+    // The encryption key of the project the fixture comes from.
+    key: &'a str,
 }
+
+// MD5 of "aboba", the encryption key of the `test-aboba` fixtures. `DEFAULT_KEY` is the MD5 of an empty key.
+const ABOBA_KEY: &str = "150f15e73422e0a5ba5b59f997fc2350";
 
 const MV_OGG_DEFAULT: &str = "./tests/assets/mv/test-default.rpgmvo";
 const MV_OGG_ABOBA: &str = "./tests/assets/mv/test-aboba.rpgmvo";
@@ -38,21 +45,25 @@ fn ogg_cases() -> Vec<TestCase<'static>> {
             path: MV_OGG_DEFAULT,
             file_type: FileType::Ogg,
             validator: is_valid_ogg,
+            key: DEFAULT_KEY,
         },
         TestCase {
             path: MV_OGG_ABOBA,
             file_type: FileType::Ogg,
             validator: is_valid_ogg,
+            key: ABOBA_KEY,
         },
         TestCase {
             path: MZ_OGG_DEFAULT,
             file_type: FileType::Ogg,
             validator: is_valid_ogg,
+            key: DEFAULT_KEY,
         },
         TestCase {
             path: MZ_OGG_ABOBA,
             file_type: FileType::Ogg,
             validator: is_valid_ogg,
+            key: ABOBA_KEY,
         },
     ]
 }
@@ -63,11 +74,13 @@ fn m4a_cases() -> Vec<TestCase<'static>> {
             path: MZ_M4A_DEFAULT,
             file_type: FileType::M4a,
             validator: is_valid_m4a,
+            key: DEFAULT_KEY,
         },
         TestCase {
             path: MZ_M4A_ABOBA,
             file_type: FileType::M4a,
             validator: is_valid_m4a,
+            key: ABOBA_KEY,
         },
     ]
 }
@@ -78,64 +91,70 @@ fn png_cases() -> Vec<TestCase<'static>> {
             path: MV_PNG_DEFAULT,
             file_type: FileType::Png,
             validator: is_valid_png,
+            key: DEFAULT_KEY,
         },
         TestCase {
             path: MV_PNG_ABOBA,
             file_type: FileType::Png,
             validator: is_valid_png,
+            key: ABOBA_KEY,
         },
         TestCase {
             path: MZ_PNG_DEFAULT,
             file_type: FileType::Png,
             validator: is_valid_png,
+            key: DEFAULT_KEY,
         },
         TestCase {
             path: MZ_PNG_ABOBA,
             file_type: FileType::Png,
             validator: is_valid_png,
+            key: ABOBA_KEY,
         },
     ]
+}
+
+// The magic bytes alone don't show that the key is right: the key is derived from them. The derived key does, since the
+// fixtures' keys are known. An M4A key is exact only in its first 8 bytes (see `Decrypter::key`).
+fn assert_key(case: &TestCase, key: Option<&str>) {
+    let length = if case.file_type.is_m4a() { 16 } else { 32 };
+    assert_eq!(
+        key.map(|key| &key[..length]),
+        Some(&case.key[..length]),
+        "{}",
+        case.path
+    );
 }
 
 #[cfg(feature = "alloc")]
 fn run_decrypt(case: &TestCase) {
     let mut d = Decrypter::new();
-    let decrypted = d.decrypt(&read(case.path).unwrap(), case.file_type).unwrap();
+    let file = read(case.path).unwrap();
+    d.set_key_from_content(&file, case.file_type).unwrap();
+    let decrypted = d.decrypt(&file).unwrap();
     assert!((case.validator)(&decrypted));
-}
-
-#[cfg(feature = "alloc")]
-fn run_encrypt_roundtrip(case: &TestCase) {
-    let mut d = Decrypter::new();
-    let original = d.decrypt(&read(case.path).unwrap(), case.file_type).unwrap();
-
-    let encrypted = d.encrypt(&original, case.file_type).unwrap();
-    let decrypted = d.decrypt(&encrypted, case.file_type).unwrap();
-
-    assert!((case.validator)(&decrypted));
+    assert_key(case, d.key());
+    assert_eq!(decrypt(&file, case.file_type).unwrap(), decrypted);
+    // Encryption undoes decryption, the header included.
+    assert_eq!(d.encrypt(&decrypted).unwrap(), file);
 }
 
 fn run_decrypt_in_place(case: &TestCase) {
     let mut d = Decrypter::new();
-    let mut buf = read(case.path).unwrap();
+    let file = read(case.path).unwrap();
+    let mut buf = file.clone();
 
-    let buf_slice = d.decrypt_in_place(&mut buf, case.file_type).unwrap();
+    d.set_key_from_content(&file, case.file_type).unwrap();
+    let buf_slice = d.decrypt_in_place(&mut buf).unwrap();
 
     assert!((case.validator)(buf_slice));
-}
-
-#[cfg(feature = "alloc")]
-fn run_encrypt_in_place_roundtrip(case: &TestCase) {
-    let mut d = Decrypter::new();
-
-    let clean = d.decrypt(&read(case.path).unwrap(), case.file_type).unwrap();
-    let mut buf = clean.clone();
-
-    d.encrypt_in_place(&mut buf, case.file_type).unwrap();
-    buf.splice(0..0, RPGM_HEADER.to_owned());
-
-    let decrypted = d.decrypt(&buf, case.file_type).unwrap();
-    assert!((case.validator)(&decrypted));
+    assert_key(case, d.key());
+    let mut one_shot = file.clone();
+    assert_eq!(decrypt_in_place(&mut one_shot, case.file_type).unwrap(), buf_slice);
+    // Encryption undoes decryption.
+    let mut payload = buf_slice.to_vec();
+    d.encrypt_in_place(&mut payload).unwrap();
+    assert_eq!(payload, file[RPGM_HEADER.len()..]);
 }
 
 macro_rules! generate_tests {
@@ -151,26 +170,10 @@ macro_rules! generate_tests {
                 }
             }
 
-            #[cfg(feature = "alloc")]
-            #[test]
-            fn encrypt_roundtrip() {
-                for c in $cases_fn() {
-                    run_encrypt_roundtrip(&c);
-                }
-            }
-
             #[test]
             fn decrypt_in_place() {
                 for c in $cases_fn() {
                     run_decrypt_in_place(&c);
-                }
-            }
-
-            #[cfg(feature = "alloc")]
-            #[test]
-            fn encrypt_in_place_roundtrip() {
-                for c in $cases_fn() {
-                    run_encrypt_in_place_roundtrip(&c);
                 }
             }
         }
@@ -202,17 +205,6 @@ mod malformed {
         assert!(decrypter.key().is_none());
     }
 
-    // Used to panic on slicing past the end of the file.
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn truncated_ogg_is_an_error() {
-        let mut file = RPGM_HEADER.to_vec();
-        for len in 0..400 {
-            file.resize(len.max(RPGM_HEADER.len()), 0);
-            assert!(Decrypter::new().decrypt(&file, FileType::Ogg).is_err(), "len {len}");
-        }
-    }
-
     // Used to underflow `i - 1` when a box name sat in the first chunk. That name is not a box, so the file is rejected.
     #[cfg(feature = "alloc")]
     #[test]
@@ -220,10 +212,7 @@ mod malformed {
         let mut file = RPGM_HEADER.to_vec();
         file.extend_from_slice(b"moov");
         file.resize(80, 0);
-        assert_eq!(
-            Decrypter::new().decrypt(&file, FileType::M4a),
-            Err(Error::InvalidContent)
-        );
+        assert_eq!(decrypt(&file, FileType::M4a), Err(Error::InvalidContent));
     }
 
     // The M4A type box size used to live in a `static mut`, so it leaked from one file into the next.
@@ -234,35 +223,36 @@ mod malformed {
         let with_box_at = |start: usize| {
             let mut file = RPGM_HEADER.to_vec();
             file.resize(80, 0);
+            file[32..16 + start].fill(b'x');
             file[16 + start..][..8].copy_from_slice(&[0, 0, 0, 8, b'm', b'o', b'o', b'v']);
             file
         };
 
-        let alone = Decrypter::new().decrypt(&with_box_at(28), FileType::M4a).unwrap();
-        Decrypter::new().decrypt(&with_box_at(40), FileType::M4a).unwrap();
-        assert_eq!(
-            Decrypter::new().decrypt(&with_box_at(28), FileType::M4a).unwrap(),
-            alone
-        );
+        let alone = decrypt(&with_box_at(28), FileType::M4a).unwrap();
+        decrypt(&with_box_at(40), FileType::M4a).unwrap();
+        assert_eq!(decrypt(&with_box_at(28), FileType::M4a).unwrap(), alone);
     }
 }
 
 mod api {
     use super::*;
-    #[cfg(feature = "alloc")]
     use rpgm_asset_decrypter_lib::Error;
 
     #[test]
-    fn extensions_are_case_insensitive() {
+    fn extensions_are_case_insensitive_and_accept_a_leading_dot() {
         assert_eq!(FileType::try_from("RPGMVP"), Ok(FileType::Png));
+        assert_eq!(FileType::try_from(".RPGMVP"), Ok(FileType::Png));
         assert_eq!(FileType::try_from("Ogg_"), Ok(FileType::Ogg));
-        assert!(FileType::try_from("png").is_err());
+        assert_eq!(FileType::try_from(".ogg_"), Ok(FileType::Ogg));
+        assert_eq!(FileType::try_from("..rpgmvp"), Err(Error::UnsupportedExtension));
+        assert_eq!(FileType::try_from("png"), Err(Error::UnsupportedExtension));
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn extensions_from_os_strings_are_case_insensitive() {
         assert_eq!(FileType::try_from(std::ffi::OsStr::new("M4A_")), Ok(FileType::M4a));
+        assert_eq!(FileType::try_from(std::ffi::OsStr::new(".M4A_")), Ok(FileType::M4a));
     }
 
     #[cfg(feature = "alloc")]
@@ -270,9 +260,13 @@ mod api {
     fn small_m4a_is_decryptable() {
         // 16 header + 28 bytes up to the box after the type box + that 8-byte `free` box: shorter than the old 80 bytes.
         let mut file = RPGM_HEADER.to_vec();
-        file.resize(44, 0);
+        file.resize(32, 0);
+        file.extend_from_slice(b"M4A isomiso2");
         file.extend_from_slice(&[0, 0, 0, 8, b'f', b'r', b'e', b'e']);
-        assert!(Decrypter::new().decrypt(&file, FileType::M4a).is_ok());
+        let decrypted = decrypt(&file, FileType::M4a).unwrap();
+        assert_eq!(&decrypted[4..12], b"ftypM4A ");
+        // Everything from original offset 16 on is stored as it is.
+        assert_eq!(decrypted[16..], file[32..]);
     }
 
     #[cfg(feature = "alloc")]
@@ -282,71 +276,35 @@ mod api {
         decrypter.set_key_from_str("d41d8cd98f00b204e9800998ecf8427e").unwrap();
 
         let mut plain: Vec<u8> = (0..100).collect();
-        plain[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-        let encrypted = decrypter.encrypt(&plain, FileType::Png).unwrap();
+        plain[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR");
+        let encrypted = decrypter.encrypt(&plain).unwrap();
         assert_eq!(&encrypted[..16], RPGM_HEADER);
         assert_eq!(encrypted.len(), 116);
         assert_eq!(&encrypted[32..], &plain[16..]);
-        assert_eq!(decrypter.decrypt(&encrypted, FileType::Png).unwrap(), plain);
-        assert_eq!(Decrypter::new().encrypt(&plain, FileType::Png), Err(Error::KeyNotSet));
-    }
-}
-
-#[cfg(feature = "alloc")]
-mod key_reuse {
-    use super::*;
-    use rpgm_asset_decrypter_lib::Error;
-
-    fn read_asset(name: &str) -> Vec<u8> {
-        read(format!("./tests/assets/mz/{name}")).unwrap()
+        assert_eq!(decrypter.decrypt(&encrypted).unwrap(), plain);
+        assert_eq!(Decrypter::new().encrypt(&plain), Err(Error::KeyNotSet));
     }
 
     #[test]
-    fn same_key_is_reused() {
+    fn xor_header_needs_a_key_and_is_an_involution() {
+        let mut buf = *b"0123456789abcdef";
+        assert_eq!(Decrypter::new().xor_header(&mut buf), Err(Error::KeyNotSet));
+        assert_eq!(&buf, b"0123456789abcdef");
+
         let mut decrypter = Decrypter::new();
-        decrypter
-            .decrypt(&read_asset("test-default.png_"), FileType::Png)
-            .unwrap();
-        assert!(
-            decrypter
-                .decrypt(&read_asset("test-default.png_"), FileType::Png)
-                .is_ok()
-        );
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn other_key_is_rejected_for_every_file_type() {
-        for (name, file_type) in [
-            ("png_", FileType::Png),
-            ("ogg_", FileType::Ogg),
-            ("m4a_", FileType::M4a),
-        ] {
-            let mut decrypter = Decrypter::new();
-            decrypter
-                .decrypt(&read_asset(&format!("test-default.{name}")), file_type)
-                .unwrap();
-
-            let other = read_asset(&format!("test-aboba.{name}"));
-            assert_eq!(decrypter.decrypt(&other, file_type), Err(Error::KeyMismatch), "{name}");
-
-            let mut in_place = other.clone();
-            assert_eq!(
-                decrypter.decrypt_in_place(&mut in_place, file_type),
-                Err(Error::KeyMismatch),
-                "{name}"
-            );
-            // A rejected file must stay untouched.
-            assert_eq!(in_place, other, "{name}");
-        }
+        decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
+        decrypter.xor_header(&mut buf).unwrap();
+        assert_ne!(&buf, b"0123456789abcdef");
+        decrypter.xor_header(&mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789abcdef");
     }
 }
 
 mod derivation {
     use super::*;
-    use rpgm_asset_decrypter_lib::{DEFAULT_KEY, Error, decrypt_in_place, encrypt_in_place};
     #[cfg(feature = "alloc")]
-    use rpgm_asset_decrypter_lib::{decrypt, encrypt};
+    use rpgm_asset_decrypter_lib::encrypt;
+    use rpgm_asset_decrypter_lib::{DEFAULT_KEY, Error, encrypt_in_place};
 
     #[cfg(feature = "alloc")]
     fn asset(name: &str) -> Vec<u8> {
@@ -358,6 +316,9 @@ mod derivation {
         let mut plain = vec![0u8; 400];
         plain[..4].copy_from_slice(&ftyp_size.to_be_bytes());
         plain[4..12].copy_from_slice(b"ftypM4A ");
+        for brand in plain[16..ftyp_size as usize].chunks_exact_mut(4) {
+            brand.copy_from_slice(b"isom");
+        }
         for &(offset, size, name) in boxes {
             plain[offset..offset + 4].copy_from_slice(&size.to_be_bytes());
             plain[offset + 4..offset + 8].copy_from_slice(name);
@@ -365,47 +326,68 @@ mod derivation {
         plain
     }
 
-    // The size of the type box as the decrypter finds it, or the error it reports.
-    fn guessed_ftyp_size(plain: &[u8]) -> Result<u32, Error> {
+    // The file as it is on disk: the RPG Maker header and `plain` encrypted with the default key.
+    fn on_disk(plain: &[u8]) -> Vec<u8> {
         let mut buffer = plain.to_vec();
-        encrypt_in_place(&mut buffer, FileType::M4a, DEFAULT_KEY).unwrap();
+        encrypt_in_place(&mut buffer, DEFAULT_KEY).unwrap();
         buffer.splice(0..0, RPGM_HEADER.to_owned());
+        buffer
+    }
+
+    // The size of the type box as key recovery finds it, or the error it reports.
+    fn guessed_ftyp_size(plain: &[u8]) -> Result<u32, Error> {
+        let mut buffer = on_disk(plain);
         let decrypted = decrypt_in_place(&mut buffer, FileType::M4a)?;
         Ok(u32::from_be_bytes(decrypted[..4].try_into().unwrap()))
     }
 
     #[test]
-    fn m4a_type_box_size_is_found_for_any_size() {
-        assert_eq!(guessed_ftyp_size(&m4a(28, &[(28, 100, b"moov")])), Ok(28));
-        assert_eq!(guessed_ftyp_size(&m4a(32, &[(32, 100, b"mdat")])), Ok(32));
-        // Long compatible brand lists used to push the next box out of the search window.
-        assert_eq!(guessed_ftyp_size(&m4a(60, &[(60, 100, b"moov")])), Ok(60));
-        assert_eq!(guessed_ftyp_size(&m4a(64, &[(64, 100, b"free")])), Ok(64));
-        assert_eq!(guessed_ftyp_size(&m4a(72, &[(72, 100, b"moov")])), Ok(72));
-        assert_eq!(guessed_ftyp_size(&m4a(200, &[(200, 100, b"moov")])), Ok(200));
+    fn m4a_type_box_size_is_found_for_every_size_in_the_search_window() {
+        // Long compatible brand lists used to push the next box out of the search window. Sizes 16..=264 are the ones
+        // whose next box header lies inside the 256-byte window that starts at original offset 16.
+        // Key recovery doesn't check the next box, so the sweep covers only the type box.
+        for ftyp_size in (16..=264).step_by(4) {
+            for box_size in 8..=400 - ftyp_size {
+                assert_eq!(
+                    guessed_ftyp_size(&m4a(ftyp_size, &[(ftyp_size as usize, box_size, b"moov")])),
+                    Ok(ftyp_size),
+                    "ftyp size {ftyp_size}, box size {box_size}"
+                );
+            }
+        }
+    }
+
+    // iTunes ends the compatible brand list with a zero word, which is not the next box's size.
+    #[test]
+    fn m4a_zero_compatible_brand_is_not_a_box_boundary() {
+        let mut plain = m4a(32, &[(32, 100, b"moov")]);
+        plain[28..32].fill(0);
+        assert_eq!(guessed_ftyp_size(&plain), Ok(32));
     }
 
     #[test]
-    fn m4a_box_names_inside_other_boxes_are_ignored() {
-        // `free` inside the payload of an unlisted `meta` box has no plausible size in front of it.
-        let plain = m4a(28, &[(28, 100, b"meta"), (52, 0, b"free")]);
-        assert_eq!(guessed_ftyp_size(&plain), Err(Error::InvalidContent));
-        // A size that doesn't fit into the file is not a box.
-        let plain = m4a(48, &[(40, 0xffff_ffff, b"moov"), (48, 100, b"mdat")]);
-        assert_eq!(guessed_ftyp_size(&plain), Ok(48));
-        // No recognized box at all: rejected, since a guessed size would give a wrong key.
+    fn m4a_uses_the_first_box_boundary_even_for_an_unknown_box_and_a_malformed_size() {
+        let mut plain = m4a(28, &[(28, 100, b"junk"), (52, 8, b"free"), (128, 100, b"mdat")]);
+        assert_eq!(guessed_ftyp_size(&plain), Ok(28));
+        assert_eq!(validate_content(&on_disk(&plain), FileType::M4a), Ok(()));
+        // A malformed first size still marks the boundary: key recovery doesn't check it, validation does.
+        plain[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(guessed_ftyp_size(&plain), Ok(28));
         assert_eq!(
-            guessed_ftyp_size(&m4a(40, &[(40, 100, b"uuid")])),
+            validate_content(&on_disk(&plain), FileType::M4a),
             Err(Error::InvalidContent)
         );
     }
 
     #[test]
     fn m4a_box_size_limit_is_inclusive() {
-        // A box may end exactly at the end of the file, but not past it.
-        assert_eq!(guessed_ftyp_size(&m4a(100, &[(100, 300, b"moov")])), Ok(100));
+        // A box may end exactly at the end of the file, but not past it. Only validation checks this.
         assert_eq!(
-            guessed_ftyp_size(&m4a(100, &[(100, 301, b"moov")])),
+            validate_content(&on_disk(&m4a(100, &[(100, 300, b"moov")])), FileType::M4a),
+            Ok(())
+        );
+        assert_eq!(
+            validate_content(&on_disk(&m4a(100, &[(100, 301, b"moov")])), FileType::M4a),
             Err(Error::InvalidContent)
         );
     }
@@ -413,39 +395,66 @@ mod derivation {
     #[test]
     fn m4a_box_at_the_edge_of_the_search_window() {
         // The search covers 256 bytes from original offset 16, so the last box header that fits starts at 264.
-        assert_eq!(guessed_ftyp_size(&m4a(28, &[(264, 136, b"moov")])), Ok(264));
+        let edge = m4a(264, &[(264, 136, b"moov")]);
+        assert_eq!(guessed_ftyp_size(&edge), Ok(264));
+        assert_eq!(validate_content(&on_disk(&edge), FileType::M4a), Ok(()));
+
+        // Key recovery finds this boundary, but its header lies past the search window, so validation rejects it.
+        let past = m4a(268, &[(268, 132, b"moov")]);
+        assert_eq!(guessed_ftyp_size(&past), Ok(268));
         assert_eq!(
-            guessed_ftyp_size(&m4a(28, &[(268, 132, b"moov")])),
+            validate_content(&on_disk(&past), FileType::M4a),
+            Err(Error::InvalidContent)
+        );
+
+        // 64 printable compatible brands fill all 256 bytes of the search window, leaving no box boundary inside it.
+        assert_eq!(
+            guessed_ftyp_size(&m4a(272, &[(272, 128, b"moov")])),
             Err(Error::InvalidContent)
         );
     }
 
-    // The key derived from an M4A is wrong when its brand (bytes 8..12) isn't `M4A `. It must not be used for a PNG.
+    // The box after `ftyp` lies within 64 bytes in both fixture layouts, so the key needs no more of the file.
     #[cfg(feature = "alloc")]
     #[test]
-    fn m4a_key_is_not_reused_for_other_types() {
-        let mut real = Decrypter::new();
-        real.set_key_from_str(DEFAULT_KEY).unwrap();
+    fn m4a_key_needs_only_a_prefix() {
+        for name in ["m4a-moov-first.rpgmvm", "m4a-moov-last.rpgmvm"] {
+            let file = read(format!("./tests/assets/variants/{name}")).unwrap();
+            let whole = Decrypter::new()
+                .set_key_from_content(&file, FileType::M4a)
+                .map(str::to_owned);
+            let prefix = Decrypter::new()
+                .set_key_from_content(&file[..64], FileType::M4a)
+                .map(str::to_owned);
+            assert_eq!(prefix, whole, "{name}");
+        }
+    }
 
-        let mut m4a_plain = m4a(28, &[(28, 100, b"moov")]);
-        m4a_plain[8..12].copy_from_slice(b"isom");
-        let m4a_file = real.encrypt(&m4a_plain, FileType::M4a).unwrap();
+    #[test]
+    fn m4a_without_a_box_after_ftyp_is_invalid_content() {
+        let mut truncated = RPGM_HEADER.to_vec();
+        truncated.resize(32, 0);
+        truncated.extend_from_slice(b"M4A isom");
 
-        let mut png_plain = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
-        png_plain.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
-        png_plain.extend_from_slice(&[0; 20]);
-        let png_file = real.encrypt(&png_plain, FileType::Png).unwrap();
+        for len in [32, 35, truncated.len()] {
+            assert_eq!(
+                Decrypter::new().set_key_from_content(&truncated[..len], FileType::M4a),
+                Err(Error::InvalidContent),
+                "len {len}"
+            );
+        }
+    }
 
-        let mut decrypter = Decrypter::new();
-        decrypter.decrypt(&m4a_file, FileType::M4a).unwrap();
-        // The M4A key can't vouch for a PNG, so the keyed method refuses the file.
-        assert_eq!(
-            decrypter.decrypt_keyed(&png_file, FileType::Png),
-            Err(Error::KeyMismatch)
-        );
-        // The mutable method derives the PNG's own key, which decrypts it exactly.
-        assert_eq!(decrypter.decrypt(&png_file, FileType::Png).unwrap(), png_plain);
-        assert_eq!(decrypter.key(), Some(DEFAULT_KEY));
+    // A PNG's width passes as a box size; its height isn't a box name. Validation rejects it, key recovery doesn't check.
+    #[test]
+    fn png_is_not_accepted_as_m4a() {
+        for path in [MV_PNG_DEFAULT, MZ_PNG_ABOBA] {
+            assert_eq!(
+                validate_content(&read(path).unwrap(), FileType::M4a),
+                Err(Error::InvalidContent),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -453,26 +462,38 @@ mod derivation {
         let mut file = RPGM_HEADER.to_vec();
         file.resize(300, 0);
 
-        for file_type in [FileType::Png, FileType::Ogg] {
-            let mut decrypter = Decrypter::new();
-            assert_eq!(
-                decrypter.set_key_from_file(&file, file_type),
-                Err(Error::InvalidContent),
-                "{file_type}"
-            );
-            assert_eq!(decrypter.key(), None);
-        }
+        // Ogg's second page must start with `OggS`, which zeros don't have.
+        let mut decrypter = Decrypter::new();
+        assert_eq!(
+            decrypter.set_key_from_content(&file, FileType::Ogg),
+            Err(Error::InvalidContent)
+        );
+        assert_eq!(decrypter.key(), None);
     }
 
     #[cfg(feature = "alloc")]
     #[test]
     fn short_png_is_an_error() {
+        // The header alone, and the header followed by fewer than the 16 bytes that key recovery reads.
+        for length in [RPGM_HEADER.len(), 31] {
+            let mut file = RPGM_HEADER.to_vec();
+            file.resize(length, 0);
+            assert_eq!(
+                decrypt(&file, FileType::Png),
+                Err(Error::UnexpectedEOF),
+                "length {length}"
+            );
+        }
+
+        // Validation also needs the bytes up to the end of IHDR.
         let mut file = RPGM_HEADER.to_vec();
         file.resize(40, 0);
-        assert_eq!(
-            Decrypter::new().decrypt(&file, FileType::Png),
-            Err(Error::UnexpectedEOF)
-        );
+        assert_eq!(validate_content(&file, FileType::Png), Err(Error::UnexpectedEOF));
+
+        // With a key, only a payload is needed.
+        let mut decrypter = Decrypter::new();
+        decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
+        assert_eq!(decrypter.decrypt(RPGM_HEADER), Err(Error::UnexpectedEOF));
     }
 
     #[test]
@@ -482,8 +503,8 @@ mod derivation {
 
         let mut garbage = RPGM_HEADER.to_vec();
         garbage.resize(300, 0);
-        assert!(decrypter.set_key_from_file(&garbage, FileType::Png).is_err());
-        assert!(decrypter.set_key_from_file(b"nope", FileType::Png).is_err());
+        assert!(decrypter.set_key_from_content(&garbage, FileType::Ogg).is_err());
+        assert!(decrypter.set_key_from_content(b"nope", FileType::Png).is_err());
         assert_eq!(decrypter.key(), Some(DEFAULT_KEY));
     }
 
@@ -496,103 +517,67 @@ mod derivation {
 
     #[cfg(feature = "alloc")]
     #[test]
-    fn header_only_file_is_an_error() {
-        assert_eq!(
-            Decrypter::new().decrypt(RPGM_HEADER, FileType::Png),
-            Err(Error::UnexpectedEOF)
-        );
-
-        let mut decrypter = Decrypter::new();
-        decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
-        assert_eq!(decrypter.decrypt(RPGM_HEADER, FileType::Png), Err(Error::UnexpectedEOF));
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn free_functions_roundtrip() {
+    fn free_functions_roundtrip_and_reject_bad_keys() {
         let original = asset("test-default.png_");
         let decrypted = decrypt(&original, FileType::Png).unwrap();
         assert_eq!(&decrypted[..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(encrypt(&decrypted, FileType::Png, DEFAULT_KEY).unwrap(), original);
+        assert_eq!(encrypt(&decrypted, DEFAULT_KEY).unwrap(), original);
 
         let mut buf = original.clone();
         assert_eq!(decrypt_in_place(&mut buf, FileType::Png).unwrap(), decrypted);
 
         let mut payload = decrypted.clone();
-        encrypt_in_place(&mut payload, FileType::Png, DEFAULT_KEY).unwrap();
+        encrypt_in_place(&mut payload, DEFAULT_KEY).unwrap();
         assert_eq!(payload, original[16..]);
 
-        assert_eq!(
-            encrypt(&decrypted, FileType::Png, "short"),
-            Err(Error::InvalidKeyLength)
-        );
-        assert_eq!(
-            encrypt_in_place(&mut payload, FileType::Png, &"z".repeat(32)),
-            Err(Error::InvalidKey)
-        );
+        assert_eq!(encrypt(&decrypted, "short"), Err(Error::InvalidKeyLength));
+        assert_eq!(encrypt_in_place(&mut payload, &"z".repeat(32)), Err(Error::InvalidKey));
     }
 
     #[cfg(feature = "alloc")]
     #[test]
-    fn encrypt_checks_the_file_type() {
+    fn encrypt_accepts_any_content() {
         let mut decrypter = Decrypter::new();
         decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
 
         let png = decrypt(&asset("test-default.png_"), FileType::Png).unwrap();
-        assert_eq!(decrypter.encrypt(&png, FileType::Ogg), Err(Error::InvalidContent));
-        assert_eq!(decrypter.encrypt(&png[..4], FileType::Png), Err(Error::UnexpectedEOF));
+        let contents: [&[u8]; 3] = [b"x", b"not a png at all", &png];
+        for content in contents {
+            let encrypted = decrypter.encrypt(content).unwrap();
+            assert_eq!(&encrypted[..RPGM_HEADER.len()], RPGM_HEADER);
+            assert_eq!(decrypter.decrypt(&encrypted).unwrap(), content);
 
-        let mut buf = png.clone();
-        assert_eq!(
-            decrypter.encrypt_in_place(&mut buf, FileType::M4a),
-            Err(Error::InvalidContent)
-        );
-        assert_eq!(buf, png, "a rejected buffer must stay untouched");
-        assert!(decrypter.encrypt_in_place(&mut buf, FileType::Png).is_ok());
+            let mut buf = content.to_vec();
+            decrypter.encrypt_in_place(&mut buf).unwrap();
+            assert_eq!(buf, encrypted[RPGM_HEADER.len()..]);
+        }
     }
 
     #[cfg(feature = "alloc")]
     #[test]
-    fn keyed_methods_share_a_decrypter() {
+    fn a_keyed_decrypter_is_shared_between_threads_and_clones_are_independent() {
         let original = asset("test-aboba.png_");
 
         let mut decrypter = Decrypter::new();
-        assert_eq!(decrypter.decrypt_keyed(&original, FileType::Png), Err(Error::KeyNotSet));
-        let expected = decrypter.decrypt(&original, FileType::Png).unwrap();
+        assert_eq!(decrypter.decrypt(&original), Err(Error::KeyNotSet));
+        decrypter.set_key_from_content(&original, FileType::Png).unwrap();
+        let expected = decrypter.decrypt(&original).unwrap();
 
-        // The key is known now, so the decrypter can be shared between threads.
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    assert_eq!(decrypter.decrypt_keyed(&original, FileType::Png).unwrap(), expected);
+                    assert_eq!(decrypter.decrypt(&original).unwrap(), expected);
 
                     let mut buf = original.clone();
-                    assert_eq!(
-                        decrypter.decrypt_in_place_keyed(&mut buf, FileType::Png).unwrap(),
-                        expected
-                    );
+                    assert_eq!(decrypter.decrypt_in_place(&mut buf).unwrap(), expected);
                 });
             }
         });
 
-        let mut clone = decrypter.clone();
+        let mut clone = decrypter;
         assert_eq!(clone.key(), decrypter.key());
-        assert_eq!(
-            clone.decrypt(&asset("test-default.png_"), FileType::Png),
-            Err(Error::KeyMismatch)
-        );
-        assert_eq!(
-            decrypter.decrypt_keyed(&asset("test-default.png_"), FileType::Png),
-            Err(Error::KeyMismatch)
-        );
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn file_type_from_os_str() {
-        use std::ffi::OsStr;
-
-        assert_eq!(FileType::try_from(OsStr::new("OGG_")), Ok(FileType::Ogg));
+        clone.set_key_from_str(DEFAULT_KEY).unwrap();
+        assert_eq!(decrypter.key(), Some(ABOBA_KEY));
     }
 
     #[test]
@@ -600,8 +585,9 @@ mod derivation {
         assert_eq!("rpgmvm".parse(), Ok(FileType::M4a));
         assert_eq!("txt".parse::<FileType>(), Err(Error::UnsupportedExtension));
 
-        for file_type in [FileType::Png, FileType::Ogg, FileType::M4a] {
-            assert_eq!(file_type.to_string(), file_type.decrypted_extension());
+        for (file_type, extension) in [(FileType::Png, "png"), (FileType::Ogg, "ogg"), (FileType::M4a, "m4a")] {
+            assert_eq!(file_type.to_string(), extension);
+            assert_eq!(file_type.decrypted_extension(), extension);
             assert_eq!(file_type.encrypted_extension(true).parse(), Ok(file_type));
             assert_eq!(file_type.encrypted_extension(false).parse(), Ok(file_type));
         }
@@ -612,9 +598,54 @@ mod derivation {
     #[cfg(feature = "serde")]
     #[test]
     fn errors_roundtrip_through_serde() {
-        for error in [Error::KeyMismatch, Error::InvalidContent, Error::UnexpectedEOF] {
+        for error in [
+            Error::KeyNotSet,
+            Error::InvalidKeyLength,
+            Error::InvalidKey,
+            Error::InvalidHeader,
+            Error::UnexpectedEOF,
+            Error::InvalidContent,
+            Error::UnsupportedExtension,
+        ] {
             let json = serde_json::to_string(&error).unwrap();
             assert_eq!(serde_json::from_str::<Error>(&json).unwrap(), error);
+        }
+    }
+
+    #[test]
+    fn each_error_displays_its_own_message() {
+        let cases = [
+            (
+                Error::KeyNotSet,
+                "Key must be set using `set_key_from_str` or `set_key_from_content` before calling a function that \
+                 needs one, such as `encrypt` or `decrypt`.",
+            ),
+            (
+                Error::InvalidKeyLength,
+                "Key must have a fixed length of 32 characters.",
+            ),
+            (Error::InvalidKey, "Key must consist of hexadecimal digits only."),
+            (
+                Error::InvalidHeader,
+                "Passed data has invalid header. RPG Maker encrypted files should always start with RPGMV header. \
+                 Either passed data is not RPG Maker data or it's corrupted.",
+            ),
+            (
+                Error::UnexpectedEOF,
+                "Unexpected end of file encountered. Either passed data is not RPG Maker data or it's corrupted.",
+            ),
+            (
+                Error::InvalidContent,
+                "Passed data doesn't look like the file type it was declared as. Either the file type is wrong or the \
+                 data is corrupted.",
+            ),
+            (
+                Error::UnsupportedExtension,
+                "File extension is not one of the supported RPG Maker encrypted asset extensions.",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
         }
     }
 }
@@ -634,37 +665,31 @@ mod validation {
     // The PNG fixture with its IHDR fields (bit depth, color type, compression, filter, interlace) replaced.
     #[cfg(feature = "alloc")]
     fn png_with_ihdr(ihdr: [u8; 5]) -> Vec<u8> {
-        let mut plain = Decrypter::new()
-            .decrypt(&read(MZ_PNG_DEFAULT).unwrap(), FileType::Png)
-            .unwrap();
+        let mut plain = decrypt(&read(MZ_PNG_DEFAULT).unwrap(), FileType::Png).unwrap();
         plain[24..29].copy_from_slice(&ihdr);
 
         let mut decrypter = Decrypter::new();
         decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
-        decrypter.encrypt(&plain, FileType::Png).unwrap()
+        decrypter.encrypt(&plain).unwrap()
     }
 
     #[cfg(feature = "alloc")]
     #[test]
     fn invalid_header_is_reported_by_every_entry_point() {
         let file = vec![0u8; 300];
-        assert_eq!(Decrypter::new().decrypt(&[], FileType::Png), Err(Error::InvalidHeader));
+        assert_eq!(decrypt(&[], FileType::Png), Err(Error::InvalidHeader));
 
         for file_type in [FileType::Png, FileType::Ogg, FileType::M4a] {
+            assert_eq!(decrypt(&file, file_type), Err(Error::InvalidHeader), "{file_type}");
             assert_eq!(
-                Decrypter::new().decrypt(&file, file_type),
-                Err(Error::InvalidHeader),
-                "{file_type}"
-            );
-            assert_eq!(
-                Decrypter::new().set_key_from_file(&file, file_type),
+                Decrypter::new().set_key_from_content(&file, file_type),
                 Err(Error::InvalidHeader),
                 "{file_type}"
             );
 
             let mut buffer = file.clone();
             assert_eq!(
-                Decrypter::new().decrypt_in_place(&mut buffer, file_type),
+                decrypt_in_place(&mut buffer, file_type),
                 Err(Error::InvalidHeader),
                 "{file_type}"
             );
@@ -673,31 +698,32 @@ mod validation {
 
         let mut decrypter = Decrypter::new();
         decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
-        assert_eq!(decrypter.decrypt_keyed(&file, FileType::Png), Err(Error::InvalidHeader));
+        assert_eq!(decrypter.decrypt(&file), Err(Error::InvalidHeader));
     }
 
+    // Key recovery doesn't check the IHDR fields, so each invalid file still derives the key. Validation rejects it.
     #[cfg(feature = "alloc")]
     #[test]
     fn png_ihdr_fields_are_checked() {
         let original = read(MZ_PNG_DEFAULT).unwrap();
-        let plain = Decrypter::new().decrypt(&original, FileType::Png).unwrap();
+        let plain = decrypt(&original, FileType::Png).unwrap();
         let valid: [u8; 5] = plain[24..29].try_into().unwrap();
-        assert_eq!(
-            Decrypter::new().set_key_from_file(&original, FileType::Png),
-            Ok(DEFAULT_KEY)
-        );
-        assert_eq!(
-            Decrypter::new().set_key_from_file(&png_with_ihdr(valid), FileType::Png),
-            Ok(DEFAULT_KEY)
-        );
+        assert_eq!(validate_content(&original, FileType::Png), Ok(()));
+        assert_eq!(validate_content(&png_with_ihdr(valid), FileType::Png), Ok(()));
 
         // One invalid value per field: bit depth, color type, compression method, filter method, interlace method.
         for (field, value) in [(0, 0), (1, 1), (2, 1), (3, 1), (4, 2)] {
             let mut ihdr = valid;
             ihdr[field] = value;
+            let file = png_with_ihdr(ihdr);
             assert_eq!(
-                Decrypter::new().set_key_from_file(&png_with_ihdr(ihdr), FileType::Png),
+                validate_content(&file, FileType::Png),
                 Err(Error::InvalidContent),
+                "field {field}"
+            );
+            assert_eq!(
+                Decrypter::new().set_key_from_content(&file, FileType::Png),
+                Ok(DEFAULT_KEY),
                 "field {field}"
             );
         }
@@ -711,26 +737,67 @@ mod validation {
 
         file[second] = b'X';
         assert_eq!(
-            Decrypter::new().set_key_from_file(&file, FileType::Ogg),
+            Decrypter::new().set_key_from_content(&file, FileType::Ogg),
             Err(Error::InvalidContent)
         );
     }
 
+    // Key recovery doesn't check these fields, so validation is the only thing that rejects them.
+    #[test]
+    fn ogg_pages_must_agree_on_serial_and_start_at_sequence_zero() {
+        let original = read(MZ_OGG_DEFAULT).unwrap();
+        assert_eq!(validate_content(&original, FileType::Ogg), Ok(()));
+        let second = second_ogg_page(&original);
+
+        // Non-zero sequence number on page 1 (file offsets 34..38).
+        let mut bad_seq = original.clone();
+        bad_seq[34] = 1;
+        assert_eq!(validate_content(&bad_seq, FileType::Ogg), Err(Error::InvalidContent));
+        assert!(Decrypter::new().set_key_from_content(&bad_seq, FileType::Ogg).is_ok());
+
+        // Different upper 16 serial bits between page 1 (offsets 32..34) and page 2 (second + 16..second + 18).
+        let mut bad_serial = original;
+        bad_serial[second + 16] ^= 1;
+        assert_eq!(validate_content(&bad_serial, FileType::Ogg), Err(Error::InvalidContent));
+        assert!(
+            Decrypter::new()
+                .set_key_from_content(&bad_serial, FileType::Ogg)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn valid_fixtures_validate() {
+        for (path, file_type) in [
+            (MZ_PNG_DEFAULT, FileType::Png),
+            (MZ_OGG_DEFAULT, FileType::Ogg),
+            (MZ_M4A_DEFAULT, FileType::M4a),
+        ] {
+            assert_eq!(validate_content(&read(path).unwrap(), file_type), Ok(()), "{path}");
+        }
+    }
+
+    // Used to panic on slicing past the end of the file.
     #[cfg(feature = "alloc")]
     #[test]
-    fn truncated_ogg_before_its_second_header_is_unexpected_eof() {
+    fn truncated_ogg_before_the_end_of_its_second_page_is_unexpected_eof() {
         let file = read(MZ_OGG_DEFAULT).unwrap();
         let second = second_ogg_page(&file);
         let header_end = second + 27 + usize::from(file[second + 26]);
+        let body_len = file[second + 27..header_end]
+            .iter()
+            .map(|&len| usize::from(len))
+            .sum::<usize>();
+        let page_end = header_end + body_len;
 
-        for len in 16..header_end {
+        for len in 16..page_end {
             assert_eq!(
-                Decrypter::new().decrypt(&file[..len], FileType::Ogg),
+                decrypt(&file[..len], FileType::Ogg),
                 Err(Error::UnexpectedEOF),
                 "len {len}"
             );
         }
-        assert!(Decrypter::new().decrypt(&file[..header_end], FileType::Ogg).is_ok());
+        assert!(decrypt(&file[..page_end], FileType::Ogg).is_ok());
     }
 
     #[test]
@@ -739,8 +806,6 @@ mod validation {
         assert!(!FileType::Ogg.is_png() && FileType::Ogg.is_ogg() && !FileType::Ogg.is_m4a());
         assert!(!FileType::M4a.is_png() && !FileType::M4a.is_ogg() && FileType::M4a.is_m4a());
 
-        assert_eq!(ENCRYPTED_ASSET_EXTS.len(), 6);
-        assert_eq!(DECRYPTED_ASSET_EXTS.len(), 3);
         for file_type in [FileType::Png, FileType::Ogg, FileType::M4a] {
             assert!(ENCRYPTED_ASSET_EXTS.contains(&file_type.encrypted_extension(true)));
             assert!(ENCRYPTED_ASSET_EXTS.contains(&file_type.encrypted_extension(false)));
@@ -750,9 +815,15 @@ mod validation {
 
     #[test]
     fn check_plain_looks_at_the_magic_bytes() {
-        assert_eq!(FileType::Png.check_plain(b"\x89PNG\r\n\x1a\n"), Ok(()));
-        assert_eq!(FileType::Png.check_plain(b"\x89PNG\r\n\x1a"), Err(Error::UnexpectedEOF));
-        assert_eq!(FileType::Png.check_plain(b"OggS\0\0\0\0"), Err(Error::InvalidContent));
+        assert_eq!(FileType::Png.check_plain(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"), Ok(()));
+        assert_eq!(
+            FileType::Png.check_plain(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHD"),
+            Err(Error::UnexpectedEOF)
+        );
+        assert_eq!(
+            FileType::Png.check_plain(b"\x89PNG\r\n\x1a\n\0\0\0\x04CgBI"),
+            Err(Error::InvalidContent)
+        );
         assert_eq!(FileType::Ogg.check_plain(b"OggS\0\0"), Ok(()));
         assert_eq!(FileType::M4a.check_plain(b"\0\0\0\x1cftypM4A "), Ok(()));
         assert_eq!(FileType::M4a.check_plain(b"\0\0\0\x1c"), Err(Error::UnexpectedEOF));
@@ -762,44 +833,33 @@ mod validation {
     #[cfg(feature = "alloc")]
     #[test]
     fn in_place_errors_leave_the_buffer_alone() {
-        let plain = Decrypter::new()
-            .decrypt(&read(MZ_PNG_DEFAULT).unwrap(), FileType::Png)
-            .unwrap();
+        let plain = decrypt(&read(MZ_PNG_DEFAULT).unwrap(), FileType::Png).unwrap();
         let mut buffer = plain.clone();
-        assert_eq!(
-            Decrypter::new().encrypt_in_place(&mut buffer, FileType::Png),
-            Err(Error::KeyNotSet)
-        );
+        assert_eq!(Decrypter::new().encrypt_in_place(&mut buffer), Err(Error::KeyNotSet));
         assert_eq!(buffer, plain);
 
         let other = read(MZ_PNG_ABOBA).unwrap();
         let mut buffer = other.clone();
-        assert_eq!(
-            Decrypter::new().decrypt_in_place_keyed(&mut buffer, FileType::Png),
-            Err(Error::KeyNotSet)
-        );
+        assert_eq!(Decrypter::new().decrypt_in_place(&mut buffer), Err(Error::KeyNotSet));
         assert_eq!(buffer, other);
 
         let mut decrypter = Decrypter::new();
         decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
-        assert_eq!(
-            decrypter.decrypt_in_place_keyed(&mut buffer, FileType::Png),
-            Err(Error::KeyMismatch)
-        );
-        assert_eq!(buffer, other);
+        let mut header_only = RPGM_HEADER.to_vec();
+        assert_eq!(decrypter.decrypt_in_place(&mut header_only), Err(Error::UnexpectedEOF));
+        assert_eq!(header_only, RPGM_HEADER);
     }
 
     #[cfg(feature = "alloc")]
     #[test]
-    fn keyed_decrypt_rejects_a_file_of_another_type() {
+    fn decrypt_uses_the_set_key_without_checking_content() {
         let mut decrypter = Decrypter::new();
-        decrypter
-            .set_key_from_file(&read(MZ_OGG_DEFAULT).unwrap(), FileType::Ogg)
-            .unwrap();
-        assert_eq!(
-            decrypter.decrypt_keyed(&read(MZ_PNG_DEFAULT).unwrap(), FileType::Ogg),
-            Err(Error::KeyMismatch)
-        );
+        decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
+
+        // Another project's file: no error, and the output isn't a PNG.
+        let other = read(MZ_PNG_ABOBA).unwrap();
+        assert!(!is_valid_png(&decrypter.decrypt(&other).unwrap()));
+        assert_eq!(decrypter.key(), Some(DEFAULT_KEY));
     }
 
     // `TryFrom<&OsStr>` exists only with the `std` feature, so this test is skipped in `no_std` and `alloc` builds.
@@ -809,6 +869,17 @@ mod validation {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
         assert_eq!(
             FileType::try_from(OsStr::from_bytes(b"\xffpng")),
+            Err(Error::UnsupportedExtension)
+        );
+    }
+
+    #[cfg(all(windows, feature = "std"))]
+    #[test]
+    fn non_utf8_extension_is_unsupported() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        // A lone surrogate is not valid UTF-16, so the name has no UTF-8 form.
+        assert_eq!(
+            FileType::try_from(OsString::from_wide(&[0xD800]).as_os_str()),
             Err(Error::UnsupportedExtension)
         );
     }

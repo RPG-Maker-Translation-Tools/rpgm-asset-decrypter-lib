@@ -1,13 +1,26 @@
 //! Run with `wasm-pack test --node wasm` (or `--headless --chrome` for a browser).
-use rpgmasd_wasm::{Decrypter, FileType, decrypt_asset, default_key, encrypt_asset, file_type_from_extension};
+use rpgmasd_wasm::{
+    Decrypter, FileType, JsUint8Array, decrypt_asset, default_key, encrypt_asset, file_type_from_extension,
+    validate_asset_content,
+};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const PNG: &[u8] = include_bytes!("../../../tests/assets/mz/test-default.png_");
 const PNG_OTHER_KEY: &[u8] = include_bytes!("../../../tests/assets/mz/test-aboba.png_");
 const OGG: &[u8] = include_bytes!("../../../tests/assets/mz/test-aboba.ogg_");
-const M4A: &[u8] = include_bytes!("../../../tests/assets/mz/test-default.m4a_");
+const M4A: &[u8] = include_bytes!("../../../tests/assets/variants/m4a-moov-last.rpgmvm");
+const M4A_PLAIN: &[u8] = include_bytes!("../../../tests/assets/variants/m4a-moov-last.m4a");
 const DEFAULT_KEY: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const ABOBA_KEY: &str = "150f15e73422e0a5ba5b59f997fc2350";
+
+fn bytes(array: JsUint8Array) -> Vec<u8> {
+    js_sys::Uint8Array::from(JsValue::from(array)).to_vec()
+}
+
+fn array(bytes: &[u8]) -> JsUint8Array {
+    JsValue::from(js_sys::Uint8Array::from(bytes)).unchecked_into()
+}
 
 fn error_name(error: &JsValue) -> String {
     String::from(
@@ -19,33 +32,46 @@ fn error_name(error: &JsValue) -> String {
 }
 
 #[wasm_bindgen_test]
-fn decrypt_derives_key_and_returns_png() {
+fn each_file_yields_its_own_projects_key() {
     let mut decrypter = Decrypter::new();
     assert_eq!(decrypter.key(), None);
 
-    let decrypted = decrypter.decrypt(PNG, FileType::Png).unwrap();
-    assert_eq!(&decrypted[..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(decrypter.key().as_deref(), Some(DEFAULT_KEY));
+    for (png, key) in [(PNG, DEFAULT_KEY), (PNG_OTHER_KEY, ABOBA_KEY)] {
+        assert_eq!(
+            decrypter
+                .set_key_from_content(&array(png), FileType::Png.into())
+                .unwrap(),
+            key
+        );
+        assert_eq!(decrypter.key().as_deref(), Some(key));
+
+        let decrypted = bytes(decrypter.decrypt(&array(png)).unwrap());
+        assert_eq!(&decrypted[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(
+            bytes(decrypt_asset(&array(png), FileType::Png.into()).unwrap()),
+            decrypted
+        );
+    }
 }
 
 #[wasm_bindgen_test]
 fn encrypt_includes_header_and_roundtrips() {
-    let decrypted = decrypt_asset(PNG, FileType::Png).unwrap();
-    assert_eq!(encrypt_asset(&decrypted, FileType::Png, DEFAULT_KEY).unwrap(), PNG);
+    let decrypted = bytes(decrypt_asset(&array(PNG), FileType::Png.into()).unwrap());
+    assert_eq!(bytes(encrypt_asset(&array(&decrypted), DEFAULT_KEY).unwrap()), PNG);
 
     let mut decrypter = Decrypter::new();
     decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
-    assert_eq!(decrypter.encrypt(&decrypted, FileType::Png).unwrap(), PNG);
+    assert_eq!(bytes(decrypter.encrypt(&array(&decrypted)).unwrap()), PNG);
 }
 
 #[wasm_bindgen_test]
-fn decrypt_keyed_needs_a_key() {
+fn decrypt_needs_a_key() {
     let mut decrypter = Decrypter::new();
-    let error = decrypter.decrypt_keyed(PNG, FileType::Png).unwrap_err();
+    let error = decrypter.decrypt(&array(PNG)).err().unwrap();
     assert_eq!(error_name(&error), "KeyNotSet");
 
     decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
-    let decrypted = decrypter.decrypt_keyed(PNG, FileType::Png).unwrap();
+    let decrypted = bytes(decrypter.decrypt(&array(PNG)).unwrap());
     assert_eq!(&decrypted[..8], b"\x89PNG\r\n\x1a\n");
 }
 
@@ -57,22 +83,59 @@ fn default_key_is_exported() {
 #[wasm_bindgen_test]
 fn ogg_and_m4a_keys_are_derived() {
     let mut decrypter = Decrypter::new();
-    let key = decrypter.set_key_from_file(OGG, FileType::Ogg).unwrap();
+    let key = decrypter
+        .set_key_from_content(&array(OGG), FileType::Ogg.into())
+        .unwrap();
     assert_eq!(key.len(), 32);
     assert_eq!(decrypter.key(), Some(key));
 
-    let decrypted = decrypt_asset(M4A, FileType::M4a).unwrap();
-    assert_eq!(&decrypted[4..8], b"ftyp");
+    // The key's last two bytes come from the stream serial number, which both pages of the stream carry.
+    let decrypted = bytes(decrypter.decrypt(&array(OGG)).unwrap());
+    let segments = usize::from(decrypted[26]);
+    let second = 27
+        + segments
+        + decrypted[27..27 + segments]
+            .iter()
+            .map(|&len| usize::from(len))
+            .sum::<usize>();
+    assert_eq!(&decrypted[second..second + 4], b"OggS");
+    assert_eq!(decrypted[14..18], decrypted[second + 14..second + 18]);
+
+    // The fixture was encrypted with the default key. A key derived from an M4A is exact only in its first 8 bytes, so the
+    // decrypted file is exact only in its first 8 bytes and from offset 16 on.
+    let key = Decrypter::new()
+        .set_key_from_content(&array(M4A), FileType::M4a.into())
+        .unwrap();
+    assert_eq!(key[..16], DEFAULT_KEY[..16]);
+
+    let decrypted = bytes(decrypt_asset(&array(M4A), FileType::M4a.into()).unwrap());
+    assert_eq!(decrypted[..8], M4A_PLAIN[..8]);
+    assert_eq!(decrypted[16..], M4A_PLAIN[16..]);
 }
 
 #[wasm_bindgen_test]
-fn a_bad_key_string_is_a_js_error_and_keeps_the_previous_key() {
+fn key_and_decrypt_read_a_prefix_of_a_large_file() {
+    // Padding past the key prefix must not change the key, and the output keeps the full length.
+    let mut padded = OGG.to_vec();
+    padded.resize(200_000, 0);
+
+    let key = Decrypter::new()
+        .set_key_from_content(&array(&padded), FileType::Ogg.into())
+        .unwrap();
+    assert_eq!(key, ABOBA_KEY);
+    assert_eq!(
+        bytes(decrypt_asset(&array(&padded), FileType::Ogg.into()).unwrap()).len(),
+        padded.len() - 16
+    );
+}
+
+#[wasm_bindgen_test]
+fn a_bad_key_string_keeps_the_previous_key() {
     let mut decrypter = Decrypter::default();
     decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
 
     let error = decrypter.set_key_from_str("abc").unwrap_err();
     assert_eq!(error_name(&error), "InvalidKeyLength");
-
     let error = decrypter
         .set_key_from_str("z41d8cd98f00b204e9800998ecf8427e")
         .unwrap_err();
@@ -82,10 +145,35 @@ fn a_bad_key_string_is_a_js_error_and_keeps_the_previous_key() {
 }
 
 #[wasm_bindgen_test]
-fn keys_are_lowercase() {
+fn failed_key_derivation_keeps_the_previous_key() {
     let mut decrypter = Decrypter::new();
-    decrypter.set_key_from_str(&DEFAULT_KEY.to_uppercase()).unwrap();
+    decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
+
+    let error = decrypter
+        .set_key_from_content(&array(b"nope"), FileType::Png.into())
+        .unwrap_err();
+    assert_eq!(error_name(&error), "InvalidHeader");
+
+    // Zeros after a valid header aren't an OGG.
+    let mut garbage = PNG[..16].to_vec();
+    garbage.resize(300, 0);
+    let error = decrypter
+        .set_key_from_content(&array(&garbage), FileType::Ogg.into())
+        .unwrap_err();
+    assert_eq!(error_name(&error), "InvalidContent");
+
     assert_eq!(decrypter.key().as_deref(), Some(DEFAULT_KEY));
+}
+
+#[wasm_bindgen_test]
+fn validate_content_checks_what_key_recovery_does_not_read() {
+    assert!(validate_asset_content(&array(PNG), FileType::Png.into()).is_ok());
+
+    // Zeros after a valid header have no IHDR.
+    let mut garbage = PNG[..16].to_vec();
+    garbage.resize(300, 0);
+    let error = validate_asset_content(&array(&garbage), FileType::Png.into()).unwrap_err();
+    assert_eq!(error_name(&error), "InvalidContent");
 }
 
 #[wasm_bindgen_test]
@@ -102,7 +190,9 @@ fn file_types_come_from_extensions() {
 fn errors_are_js_errors_named_after_the_variant() {
     let mut decrypter = Decrypter::new();
 
-    let error = decrypter.decrypt(b"not an rpg maker file", FileType::Png).unwrap_err();
+    let error = decrypt_asset(&array(b"not an rpg maker file"), FileType::Png.into())
+        .err()
+        .unwrap();
     assert_eq!(error_name(&error), "InvalidHeader");
 
     let error = decrypter.set_key_from_str("short").unwrap_err();
@@ -113,32 +203,90 @@ fn errors_are_js_errors_named_after_the_variant() {
         .unwrap_err();
     assert_eq!(error_name(&error), "InvalidKey");
 
-    let error = decrypter.encrypt(b"data", FileType::Png).unwrap_err();
+    let error = decrypter.encrypt(&array(b"data")).err().unwrap();
     assert_eq!(error_name(&error), "KeyNotSet");
 
-    let error = decrypter.decrypt(&PNG[..20], FileType::Png).unwrap_err();
+    let error = decrypt_asset(&array(&PNG[..20]), FileType::Png.into()).err().unwrap();
     assert_eq!(error_name(&error), "UnexpectedEOF");
 
     // Zeros after a valid header aren't an OGG.
     let mut garbage = PNG[..16].to_vec();
     garbage.resize(300, 0);
-    let error = decrypter.decrypt(&garbage, FileType::Ogg).unwrap_err();
+    let error = decrypt_asset(&array(&garbage), FileType::Ogg.into()).err().unwrap();
     assert_eq!(error_name(&error), "InvalidContent");
 }
 
 #[wasm_bindgen_test]
-fn reusing_a_key_for_another_project_is_a_mismatch() {
+fn invalid_file_type_throws_named_error_without_locking_decrypter() {
     let mut decrypter = Decrypter::new();
-    decrypter.decrypt(PNG, FileType::Png).unwrap();
 
-    let error = decrypter.decrypt(PNG_OTHER_KEY, FileType::Png).unwrap_err();
-    assert_eq!(error_name(&error), "KeyMismatch");
+    for bad in [
+        JsValue::UNDEFINED,
+        JsValue::NULL,
+        JsValue::from_str("ogg"),
+        JsValue::from_f64(-1.0),
+        JsValue::from_f64(99.0),
+    ] {
+        let error = decrypter.set_key_from_content(&array(PNG), bad.clone()).unwrap_err();
+        assert_eq!(error_name(&error), "InvalidFileType");
+
+        let error = decrypt_asset(&array(PNG), bad.clone()).err().unwrap();
+        assert_eq!(error_name(&error), "InvalidFileType");
+    }
+
+    // `decrypter` must remain usable after rejecting invalid `fileType` values.
+    decrypter
+        .set_key_from_content(&array(PNG), FileType::Png.into())
+        .unwrap();
+    let decrypted = bytes(decrypter.decrypt(&array(PNG)).unwrap());
+    assert_eq!(&decrypted[..8], b"\x89PNG\r\n\x1a\n");
 }
 
 #[wasm_bindgen_test]
-fn encrypt_rejects_the_wrong_file_type() {
-    let decrypted = decrypt_asset(PNG, FileType::Png).unwrap();
+fn encrypt_asset_rejects_bad_keys() {
+    let decrypted = bytes(decrypt_asset(&array(PNG), FileType::Png.into()).unwrap());
 
-    let error = encrypt_asset(&decrypted, FileType::Ogg, DEFAULT_KEY).unwrap_err();
-    assert_eq!(error_name(&error), "InvalidContent");
+    for (key, expected) in [
+        ("short", "InvalidKeyLength"),
+        ("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "InvalidKey"),
+    ] {
+        let error = encrypt_asset(&array(&decrypted), key).err().unwrap();
+        assert_eq!(error_name(&error), expected);
+    }
+}
+
+#[wasm_bindgen_test]
+fn decrypt_leaves_its_input_alone() {
+    let mut decrypter = Decrypter::new();
+    decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
+
+    let input = array(PNG);
+    let view = js_sys::Uint8Array::from(JsValue::from(decrypter.decrypt(&input).unwrap()));
+    assert_eq!(
+        view.to_vec(),
+        bytes(decrypt_asset(&array(PNG), FileType::Png.into()).unwrap())
+    );
+    assert_eq!(bytes(input), PNG);
+
+    // A value that isn't a `Uint8Array` is an error, not a trap.
+    assert!(decrypter.decrypt(&JsValue::NULL.unchecked_into()).is_err());
+}
+
+#[wasm_bindgen_test]
+fn encrypt_leaves_its_input_alone() {
+    let mut decrypter = Decrypter::new();
+    decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
+    let plain = bytes(decrypt_asset(&array(PNG), FileType::Png.into()).unwrap());
+
+    let input = array(&plain);
+    assert_eq!(bytes(decrypter.encrypt(&input).unwrap()), PNG);
+    assert_eq!(bytes(input), plain);
+
+    // Any length encrypts: the header, then the input.
+    let encrypted = bytes(decrypter.encrypt(&array(b"Ogg")).unwrap());
+    assert_eq!(encrypted.len(), 19);
+    assert_eq!(encrypted[..16], PNG[..16]);
+
+    // A value that isn't a `Uint8Array` is an error, not a trap.
+    assert!(decrypter.encrypt(&JsValue::NULL.unchecked_into()).is_err());
 }

@@ -3,7 +3,14 @@
 use std::{fs, path::Path};
 
 // Selector byte per extension: 0 = PNG, 1 = OGG, 2 = M4A, the file types the targets pick between.
-const SELECTORS: [(&str, u8); 5] = [("png_", 0), ("rpgmvp", 0), ("ogg_", 1), ("rpgmvo", 1), ("m4a_", 2)];
+const SELECTORS: [(&str, u8); 6] = [
+    ("png_", 0),
+    ("rpgmvp", 0),
+    ("ogg_", 1),
+    ("rpgmvo", 1),
+    ("m4a_", 2),
+    ("rpgmvm", 2),
+];
 
 // The key target takes any UTF-8 text, and a key is accepted only as 32 hex digits, in either case.
 const KEYS: [&str; 2] = ["0123456789abcdef0123456789abcdef", "0123456789ABCDEF0123456789ABCDEF"];
@@ -18,7 +25,7 @@ fn main() {
     }
 
     let assets = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/assets"));
-    for directory in ["mv", "mz"] {
+    for directory in ["mv", "mz", "variants"] {
         for entry in fs::read_dir(assets.join(directory)).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let extension = name.rsplit('.').next().unwrap_or_default();

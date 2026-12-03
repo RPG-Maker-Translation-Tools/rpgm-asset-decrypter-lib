@@ -1,10 +1,9 @@
-// Exercises the handle-based part of the C API, which the Rust tests reach only through the fuzz target.
-// Built against the cbindgen header, so it also checks that the header declares what the library exports.
+// Built against the installed header and static library from `cargo-c`, checking that the C header matches the ABI.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "rpgmasd.h"
+#include <rpgmasd/rpgmasd.h>
 
 #define CHECK(expr)                                                                    \
   do {                                                                                 \
@@ -34,9 +33,10 @@ int main(void) {
   CHECK(strlen(key) == RPGMASD_KEY_STR_LENGTH);
   CHECK(strcmp(key, rpgmasd_default_key()) == 0);
 
-  // A PNG magic followed by filler, so the magic check in the encrypt functions passes.
+  // The PNG signature and IHDR chunk header, followed by filler.
   unsigned char plain[32];
-  static const unsigned char png_magic[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  static const unsigned char png_magic[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+                                            0,    0,   0,   13,  'I',  'H',  'D',  'R'};
   memcpy(plain, png_magic, sizeof png_magic);
   for (size_t at = sizeof png_magic; at < sizeof plain; at++) {
     plain[at] = (unsigned char)at;
@@ -45,14 +45,14 @@ int main(void) {
   // Too small: the status says so, and the required size is still reported.
   unsigned char small[RPGMASD_HEADER_LENGTH];
   size_t needed = 0;
-  CHECK(rpgmasd_decrypter_encrypt_into(decrypter, plain, sizeof plain, RPGMASD_FILE_TYPE_PNG, small, sizeof small,
+  CHECK(rpgmasd_decrypter_encrypt_into(decrypter, plain, sizeof plain, small, sizeof small,
                                        &needed) == RPGMASD_STATUS_BUFFER_TOO_SMALL);
   CHECK(needed == RPGMASD_HEADER_LENGTH + sizeof plain);
 
   // A complete file: the header, then the payload, which must decrypt back to the plaintext.
   unsigned char file[RPGMASD_HEADER_LENGTH + sizeof plain];
   size_t file_len = 0;
-  CHECK(rpgmasd_decrypter_encrypt_into(decrypter, plain, sizeof plain, RPGMASD_FILE_TYPE_PNG, file, sizeof file,
+  CHECK(rpgmasd_decrypter_encrypt_into(decrypter, plain, sizeof plain, file, sizeof file,
                                        &file_len) == RPGMASD_STATUS_OK);
   CHECK(file_len == RPGMASD_HEADER_LENGTH + sizeof plain);
   CHECK(memcmp(file, header, RPGMASD_HEADER_LENGTH) == 0);
@@ -60,14 +60,13 @@ int main(void) {
   // Decryption takes the whole file; the plaintext is valid from offset RPGMASD_HEADER_LENGTH on.
   unsigned char decrypted[RPGMASD_HEADER_LENGTH + sizeof plain];
   memcpy(decrypted, file, file_len);
-  CHECK(rpgmasd_decrypter_decrypt_in_place_keyed(decrypter, decrypted, file_len, RPGMASD_FILE_TYPE_PNG) ==
-        RPGMASD_STATUS_OK);
+  CHECK(rpgmasd_decrypter_decrypt_in_place(decrypter, decrypted, file_len) == RPGMASD_STATUS_OK);
   CHECK(memcmp(decrypted + RPGMASD_HEADER_LENGTH, plain, sizeof plain) == 0);
 
   // The encrypt-in-place path produces the same payload as encrypt_into.
   unsigned char in_place[sizeof plain];
   memcpy(in_place, plain, sizeof plain);
-  CHECK(rpgmasd_decrypter_encrypt_in_place(decrypter, in_place, sizeof in_place, RPGMASD_FILE_TYPE_PNG) ==
+  CHECK(rpgmasd_decrypter_encrypt_in_place(decrypter, in_place, sizeof in_place) ==
         RPGMASD_STATUS_OK);
   CHECK(memcmp(in_place, file + RPGMASD_HEADER_LENGTH, sizeof in_place) == 0);
 

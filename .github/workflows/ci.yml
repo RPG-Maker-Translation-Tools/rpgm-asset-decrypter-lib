@@ -28,6 +28,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # The release workflow tags from the commit message alone, and runs only if CI passes.
+      - name: Release version matches Cargo.toml
+        if: github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release v')
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          TAG=$(printf '%s\n' "$MESSAGE" | grep -oE 'Release v[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | cut -d' ' -f2)
+          grep -qxF "version = \"${TAG#v}\"" Cargo.toml || { echo "Cargo.toml version doesn't match '$TAG'"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -61,9 +69,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7m-none-eabi
       - uses: Swatinem/rust-cache@v2
       - name: no_std
         run: cargo check --locked --all-targets -p rpgm-asset-decrypter-lib --no-default-features
+      # A target without `std`: on the host, a dependency that pulls it in goes unnoticed.
+      - name: serde without std
+        run: cargo check --locked -p rpgm-asset-decrypter-lib --no-default-features --features serde --target thumbv7m-none-eabi
       - name: alloc
         run: cargo check --locked --all-targets -p rpgm-asset-decrypter-lib --no-default-features --features alloc
       - name: C library without std
@@ -78,10 +91,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.81
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       # Libraries only: the dev-dependencies need a newer Cargo than 1.81 to even be parsed.
       - run: cargo check --locked -p rpgm-asset-decrypter-lib -p rpgmasd-capi --lib --all-features
       - run: cargo check --locked -p rpgmasd-capi --lib --no-default-features
+      - run: cargo check --locked -p rpgmasd-wasm --lib --target wasm32-unknown-unknown
 
   miri:
     name: Miri
@@ -129,7 +145,8 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
         run: |
           cargo build -Zbuild-std --locked --target x86_64-unknown-linux-gnu --all-features -p rpgmasd-capi
-          cbindgen --config capi/cbindgen.toml --crate rpgmasd-capi --output target/capi/rpgmasd.h
+          mkdir -p target/capi/rpgmasd
+          cbindgen --config capi/cbindgen.toml --crate rpgmasd-capi --output target/capi/rpgmasd/rpgmasd.h
           clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -Itarget/capi capi/tests/c_api.c target/x86_64-unknown-linux-gnu/debug/librpgmasd.a -lpthread -ldl -lm -o target/capi/c_api_asan
           target/capi/c_api_asan
 
@@ -145,10 +162,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cbindgen
-      - run: cargo build --locked -p rpgmasd-capi --all-features
-      - run: cbindgen --config capi/cbindgen.toml --crate rpgmasd-capi --output target/capi/rpgmasd.h
-      - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/librpgmasd.a -lpthread -ldl -lm -o target/capi/c_api
+          tool: cargo-c
+      - run: cargo cinstall --locked --manifest-path capi/Cargo.toml --prefix=/usr --libdir=/usr/lib --destdir=target/capi
+      - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi/usr/include capi/tests/c_api.c target/capi/usr/lib/librpgmasd.a -lpthread -ldl -lm -o target/capi/c_api
       - run: target/capi/c_api
 
   wasm:
@@ -179,6 +195,68 @@ jobs:
         run: |
           wasm-pack test --headless --chrome wasm --all-features 2>&1 | tee chrome.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' chrome.log
+      # The README's build command; only a release build runs `wasm-opt` with the flags in `wasm/Cargo.toml`.
+      - name: Release build
+        run: wasm-pack build --release --target web wasm
+      - name: Package the WASM build
+        run: rm -f wasm/pkg/.gitignore && tar -czf rpgmasd-wasm.tar.gz -C wasm/pkg .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-wasm
+          path: rpgmasd-wasm.tar.gz
+          if-no-files-found: error
+
+  dist:
+    name: C library (${{ matrix.target }})
+    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            variant: std
+            flags: ""
+            libs: librpgmasd.so librpgmasd.a
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            variant: nostd
+            flags: --no-default-features
+            libs: librpgmasd.so librpgmasd.a
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            variant: std
+            flags: ""
+            libs: rpgmasd.dll rpgmasd.dll.lib rpgmasd.lib rpgmasd.pdb
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            variant: nostd
+            flags: --no-default-features
+            libs: rpgmasd.dll rpgmasd.dll.lib rpgmasd.lib rpgmasd.pdb
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cbindgen
+      - run: cargo build --locked --profile dist -p rpgmasd-capi ${{ matrix.flags }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p stage/include/rpgmasd stage/lib
+          cbindgen --config capi/cbindgen.toml --crate rpgmasd-capi --output stage/include/rpgmasd/rpgmasd.h
+          for lib in ${{ matrix.libs }}; do cp "target/dist/$lib" stage/lib/; done
+          cp LICENSE.md stage/
+          tar -czf "rpgmasd-${{ matrix.target }}-${{ matrix.variant }}.tar.gz" -C stage .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}-${{ matrix.variant }}
+          path: rpgmasd-${{ matrix.target }}-${{ matrix.variant }}.tar.gz
+          if-no-files-found: error
 
   fuzz:
     name: Fuzz (${{ matrix.target }})

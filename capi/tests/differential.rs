@@ -1,12 +1,17 @@
 //! The C ABI and the Rust API must agree on every input, and both must match [`reference_payload`], which states the
 //! format directly: the first 16 bytes of a payload are XORed with the key, and the rest is stored as it is.
 use proptest::{collection::vec, prelude::*, sample::select, test_runner::Config as ProptestConfig};
-use rpgm_asset_decrypter_lib::{FileType, HEADER_LENGTH, RPGM_HEADER, decrypt_in_place, encrypt_in_place};
+use rpgm_asset_decrypter_lib::{Error, FileType, HEADER_LENGTH, RPGM_HEADER, decrypt_in_place, encrypt_in_place};
 use rpgmasd::{
-    RPGMASD_FILE_TYPE_M4A, RPGMASD_FILE_TYPE_OGG, RPGMASD_FILE_TYPE_PNG, RpgmasdStatus, rpgmasd_decrypt_asset_in_place,
-    rpgmasd_encrypt_asset_in_place,
+    RPGMASD_FILE_TYPE_M4A, RPGMASD_FILE_TYPE_OGG, RPGMASD_FILE_TYPE_PNG, RPGMASD_KEY_BUFFER_LENGTH, RpgmasdDecrypter,
+    RpgmasdStatus, rpgmasd_decrypt_asset_in_place, rpgmasd_decrypter_decrypt_in_place,
+    rpgmasd_decrypter_encrypt_in_place, rpgmasd_decrypter_encrypt_into, rpgmasd_decrypter_init,
+    rpgmasd_decrypter_set_key_from_content, rpgmasd_decrypter_set_key_from_str, rpgmasd_encrypt_asset_in_place,
 };
-use std::ffi::CString;
+use std::{
+    ffi::{CString, c_char},
+    mem::MaybeUninit,
+};
 
 fn file_types() -> impl Strategy<Value = (u32, FileType)> {
     select(vec![
@@ -18,16 +23,6 @@ fn file_types() -> impl Strategy<Value = (u32, FileType)> {
 
 fn key_hex(key: &[u8; 16]) -> String {
     key.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-// The bytes every file of `file_type` starts with, followed by `body`.
-fn with_magic(file_type: FileType, body: &[u8]) -> Vec<u8> {
-    let magic: &[u8] = match file_type {
-        FileType::Png => b"\x89PNG\r\n\x1a\n",
-        FileType::Ogg => b"OggS",
-        _ => b"\0\0\0\x1cftypM4A ",
-    };
-    [magic, body].concat()
 }
 
 // A PNG whose IHDR passes the checker (8-bit RGBA, not interlaced), followed by `tail`.
@@ -48,49 +43,103 @@ fn reference_payload(payload: &[u8], key: &[u8; 16]) -> Vec<u8> {
     out
 }
 
+// The status the C ABI reports for each error a decryption of framed bytes can end in.
+fn expected_status(error: &Error) -> RpgmasdStatus {
+    match error {
+        Error::InvalidHeader => RpgmasdStatus::InvalidHeader,
+        Error::UnexpectedEOF => RpgmasdStatus::UnexpectedEof,
+        Error::InvalidContent => RpgmasdStatus::InvalidContent,
+        other => unreachable!("{other:?}"),
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 256 }))]
 
     // Encrypting in place gives the same result through the C ABI and the Rust API, and both match the reference.
+    // The key is valid, so all of them always succeed, whatever the content.
     #[test]
     fn encrypt_in_place_agrees_across_the_c_abi_and_the_rust_api(
         key in any::<[u8; 16]>(),
-        (code, file_type) in file_types(),
-        body in vec(any::<u8>(), 0..256),
+        plain in vec(any::<u8>(), 0..256),
     ) {
         let key_hex = key_hex(&key);
         let key_c = CString::new(key_hex.as_bytes()).unwrap();
-        let plain = with_magic(file_type, &body);
 
         let mut rust = plain.clone();
-        let rust_result = encrypt_in_place(&mut rust, file_type, &key_hex);
+        let rust_result = encrypt_in_place(&mut rust, &key_hex);
 
         let mut c = plain.clone();
         // SAFETY: `c` is readable and writable for `c.len()` bytes and nothing else touches it during the call;
         // `key_c` is a NUL-terminated string that lives past the call.
-        let status = unsafe { rpgmasd_encrypt_asset_in_place(c.as_mut_ptr(), c.len(), code, key_c.as_ptr()) };
+        let status = unsafe { rpgmasd_encrypt_asset_in_place(c.as_mut_ptr(), c.len(), key_c.as_ptr()) };
 
-        match rust_result {
-            Ok(()) => {
-                prop_assert_eq!(status, RpgmasdStatus::Ok);
-                prop_assert_eq!(&c, &reference_payload(&plain, &key));
-                prop_assert_eq!(&c, &rust);
-            }
-            Err(_) => {
-                prop_assert_ne!(status, RpgmasdStatus::Ok);
-                prop_assert_eq!(&c, &plain);
-            }
+        prop_assert_eq!(rust_result, Ok(()));
+        prop_assert_eq!(status, RpgmasdStatus::Ok);
+        prop_assert_eq!(&c, &reference_payload(&plain, &key));
+        prop_assert_eq!(&c, &rust);
+
+        // Handle-based encrypt_in_place, encrypt_into, and decrypt_in_place must also agree.
+        let mut slot = MaybeUninit::<RpgmasdDecrypter>::uninit();
+        let mut handle_in_place = plain.clone();
+        let mut framed = vec![0u8; HEADER_LENGTH + plain.len()];
+        let mut written = 0usize;
+        unsafe {
+            prop_assert_eq!(rpgmasd_decrypter_init(slot.as_mut_ptr()), RpgmasdStatus::Ok);
+            prop_assert_eq!(
+                rpgmasd_decrypter_set_key_from_str(slot.as_mut_ptr(), key_c.as_ptr()),
+                RpgmasdStatus::Ok
+            );
+            prop_assert_eq!(
+                rpgmasd_decrypter_encrypt_in_place(slot.as_ptr(), handle_in_place.as_mut_ptr(), handle_in_place.len()),
+                RpgmasdStatus::Ok
+            );
+            prop_assert_eq!(
+
+                    rpgmasd_decrypter_encrypt_into(slot.as_ptr(),
+                    plain.as_ptr(),
+                    plain.len(),
+                    framed.as_mut_ptr(),
+                    framed.len(),
+                    &mut written,
+                ),
+                RpgmasdStatus::Ok
+            );
+            prop_assert_eq!(written, framed.len());
+            prop_assert_eq!(&handle_in_place, &c);
+            prop_assert_eq!(&framed[..HEADER_LENGTH], RPGM_HEADER);
+            prop_assert_eq!(&framed[HEADER_LENGTH..], &c[..]);
+
+            // A header with no payload is not decryptable.
+            let expected = if plain.is_empty() {
+                RpgmasdStatus::UnexpectedEof
+            } else {
+                RpgmasdStatus::Ok
+            };
+            prop_assert_eq!(
+                rpgmasd_decrypter_decrypt_in_place(slot.as_ptr(), framed.as_mut_ptr(), framed.len()),
+                expected
+            );
+            prop_assert_eq!(&framed[HEADER_LENGTH..], &plain[..]);
         }
     }
 
-    // Arbitrary framed input is accepted by the C ABI exactly when the Rust API accepts it, and the bytes after the
-    // header agree.
+    // Framed input is accepted by the C ABI exactly when the Rust API accepts it, and the bytes after the header agree.
+    // Arbitrary bodies are almost never accepted, so half of the cases are a valid encrypted PNG, to reach that branch.
     #[test]
     fn decrypt_in_place_agrees_across_the_c_abi_and_the_rust_api(
         (code, file_type) in file_types(),
         body in vec(any::<u8>(), 0..512),
+        valid_png_key in proptest::option::of(any::<[u8; 16]>()),
     ) {
-        let input = [RPGM_HEADER, &body[..]].concat();
+        let (code, file_type, input) = match valid_png_key {
+            Some(key) => (
+                RPGMASD_FILE_TYPE_PNG,
+                FileType::Png,
+                [RPGM_HEADER, &reference_payload(&png(1, 1, &body), &key)[..]].concat(),
+            ),
+            None => (code, file_type, [RPGM_HEADER, &body[..]].concat()),
+        };
 
         let mut rust = input.clone();
         let rust_result = decrypt_in_place(&mut rust, file_type).map(<[u8]>::to_vec);
@@ -99,12 +148,37 @@ proptest! {
         // SAFETY: as in the encrypt test above, `c` is valid for its length and exclusively ours during the call.
         let status = unsafe { rpgmasd_decrypt_asset_in_place(c.as_mut_ptr(), c.len(), code) };
 
+        // A handle keyed from the same file gives the same result as the one-shot call.
+        let mut slot = MaybeUninit::<RpgmasdDecrypter>::uninit();
+        let mut handle_c = input.clone();
+        let mut key_out = [0 as c_char; RPGMASD_KEY_BUFFER_LENGTH];
+        let handle_status = unsafe {
+            assert_eq!(rpgmasd_decrypter_init(slot.as_mut_ptr()), RpgmasdStatus::Ok);
+            match rpgmasd_decrypter_set_key_from_content(
+                slot.as_mut_ptr(),
+                handle_c.as_ptr(),
+                handle_c.len(),
+                code,
+                key_out.as_mut_ptr(),
+                key_out.len(),
+            ) {
+                RpgmasdStatus::Ok => {
+                    rpgmasd_decrypter_decrypt_in_place(slot.as_ptr(), handle_c.as_mut_ptr(), handle_c.len())
+                }
+                error => error,
+            }
+        };
+        prop_assert_eq!(handle_status, status);
+        prop_assert_eq!(&handle_c, &c);
+
         match rust_result {
             Ok(_) => {
                 prop_assert_eq!(status, RpgmasdStatus::Ok);
                 prop_assert_eq!(&c[HEADER_LENGTH..], &rust[HEADER_LENGTH..]);
+                // The format leaves everything after the first 16 payload bytes as it is, whatever the key.
+                prop_assert_eq!(c.get(HEADER_LENGTH + 16..), input.get(HEADER_LENGTH + 16..));
             }
-            Err(_) => prop_assert_ne!(status, RpgmasdStatus::Ok),
+            Err(error) => prop_assert_eq!(status, expected_status(&error)),
         }
     }
 

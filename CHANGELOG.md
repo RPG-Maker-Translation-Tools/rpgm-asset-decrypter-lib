@@ -1,3 +1,49 @@
+## 6.0.0
+
+### Breaking
+
+- `Decrypter` no longer derives or caches keys while decrypting. `Decrypter::decrypt` and `decrypt_in_place` use the key you set, take only the file content and replace `decrypt_keyed` and `decrypt_in_place_keyed`. The free `decrypt` and `decrypt_in_place` functions derive the key from each file.
+- C `rpgmasd_decrypter_decrypt_in_place` now uses the set key and takes no `file_type`; it replaces `rpgmasd_decrypter_decrypt_in_place_keyed`. Use `rpgmasd_decrypt_asset_in_place` to derive the key from the file. `RPGMASD_DECRYPTER_SIZE` is now 49.
+- WASM `Decrypter.decrypt(fileContent)` now uses the set key and replaces `decryptKeyed`. Use `decryptAsset` to derive the key from the file.
+- Removed `Error::KeyMismatch` (and `RPGMASD_STATUS_KEY_MISMATCH` / `"KeyMismatch"`). A key is not checked against the file it decrypts.
+- C status numbers after the removed one have shifted: `RPGMASD_STATUS_INVALID_CONTENT` is now 9, `RPGMASD_STATUS_BUFFER_TOO_SMALL` 10 and `RPGMASD_STATUS_UNKNOWN` 11.
+- `Decrypter::set_key_from_file` is renamed `set_key_from_content`. The C function is `rpgmasd_decrypter_set_key_from_content` and the WASM method is `setKeyFromContent`. `set_key_from_file_with_len` is removed.
+- Key recovery no longer validates. `set_key_from_content`, `decrypt`, `decrypt_in_place` and WASM `decryptAsset` no longer return `InvalidContent` for a file of the wrong type. Call `validate_content` on the whole file to check it. The C API has no validator.
+- Encryption no longer checks the content, so any bytes are encrypted. `encrypt` and `encrypt_in_place` lose their `file_type` argument (`encryptAsset` and `Decrypter.encrypt` in WASM too, and `rpgmasd_decrypter_encrypt_in_place`, `rpgmasd_decrypter_encrypt_into` and `rpgmasd_encrypt_asset_in_place` in C). They no longer return `InvalidContent`, `UnexpectedEOF` or `InvalidFileType`.
+
+### Added
+
+- `validate_content(file_content, file_type)` checks the plaintext fields that key recovery skips: the PNG IHDR fields, the Ogg page fields, and the M4A box after `ftyp`. WASM exports it as `validateContent`.
+- Releases attach prebuilt C libraries (shared and static, `-O2 -g`) for Linux x86_64 and Windows x86_64 MSVC, with the header, and the WASM package.
+
+### Fixed
+
+- M4A key recovery accepts all-zero compatible brands, as found in iTunes files.
+- `validate_content` rejects an M4A whose box after `ftyp` has no printable name with `InvalidContent`, so a PNG is no longer accepted as M4A.
+- The `serde` feature no longer enables `std`, so it works in `no_std` builds.
+
+### Changed
+
+- Parsing a `FileType` from an extension now accepts an optional leading dot (such as `".rpgmvp"`), matching WASM's `fileTypeFromExtension`.
+- `validate_content` checks that the first Ogg page has sequence number 0 and shares the second page's upper 16 serial bits, rejecting mismatched streams with `InvalidContent`.
+- M4A key recovery needs only the bytes up to the box after `ftyp`, at most 288 bytes. PNG key recovery needs 32 bytes.
+
+### Removed
+
+- Dropped the `thiserror` dependency in favor of `core::error::Error`.
+
+### C
+
+- All buffer-taking functions now reject `data_len > PTRDIFF_MAX` (`isize::MAX`) with `RPGMASD_STATUS_BUFFER_TOO_SMALL` instead of triggering slice UB.
+- `rpgmasd_decrypter_encrypt_into` now validates the key and plain magic bytes before writing `out_len` or touching `out`, and bare-metal (`target_os = "none"`) `no_std` builds no longer reference `abort`.
+- Dropped the unused `<stdbool.h>` include from `rpgmasd.h` and stopped pulling `rpgm-asset-decrypter-lib/std` into `rpgmasd-capi`.
+
+### WASM
+
+- Invalid `fileType` values passed from JavaScript now throw an `Error` with `name = "InvalidFileType"` cleanly instead of coercing to `FileType.Png` or leaking WebAssembly memory and locking `Decrypter`.
+- `decrypt`, `encrypt`, `decryptAsset`, and `encryptAsset` now copy directly into a JS `Uint8Array` without shifting the asset buffer in WebAssembly memory.
+- `Decrypter.decrypt`, `Decrypter.encrypt`, `encryptAsset`, `decryptAsset` and `setKeyFromFile` no longer copy the whole file into WebAssembly memory.
+
 ## 5.0.0
 
 - **Breaking:** `FileType` variants are renamed to `Png`, `Ogg` and `M4a`.
@@ -15,3 +61,7 @@
 - The minimum supported Rust version is now 1.81, up from 1.77.
 - Fixed: a key derived from an M4A file could corrupt PNG and OGG files decrypted after it with the same `Decrypter`. Those files now derive their own key, and the `*_keyed` methods return `KeyMismatch` for them.
 - Deriving a key from an M4A file now fails with `InvalidContent` when no box follows the type box, instead of assuming a 28-byte header.
+- Keyed PNG decryption verifies the complete fixed header, and Ogg key recovery rejects incomplete first or second pages.
+- M4A key recovery recognizes the first box after the compatible brands, including boxes with unfamiliar names.
+- C encryption accepts uninitialized output buffers safely.
+- WebAssembly decryption uses one asset-sized buffer inside WebAssembly.

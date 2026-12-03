@@ -1,20 +1,16 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use rpgm_asset_decrypter_lib::{Decrypter, FileType};
+use rpgm_asset_decrypter_lib::Decrypter;
 
-// Each file type with the bytes its files start with.
-const TYPES: [(FileType, &[u8]); 3] = [
-    (FileType::Png, b"\x89PNG\r\n\x1a\n"),
-    (FileType::Ogg, b"OggS"),
-    (FileType::M4a, b"\0\0\0\x1cftypM4A "),
-];
+// The bytes PNG, Ogg and M4A files start with.
+const MAGICS: [&[u8]; 3] = [b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR", b"OggS", b"\0\0\0\x1cftypM4A "];
 
 // Whatever the key is, a file of every type encrypted with it must decrypt back to the original.
 fn assert_round_trip(decrypter: &Decrypter, body: &[u8]) {
-    for (file_type, magic) in TYPES {
+    for magic in MAGICS {
         let plain = [magic, body].concat();
-        let encrypted = decrypter.encrypt(&plain, file_type).unwrap();
-        assert!(decrypter.decrypt_keyed(&encrypted, file_type).unwrap() == plain);
+        let encrypted = decrypter.encrypt(&plain).unwrap();
+        assert!(decrypter.decrypt(&encrypted).unwrap() == plain);
     }
 }
 

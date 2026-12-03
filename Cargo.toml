@@ -12,13 +12,21 @@ homepage.workspace = true
 license.workspace = true
 keywords = ["rpgmaker", "assets", "decrypt", "encrypt", "mv"]
 categories = ["encoding", "game-development"]
-exclude = ["/.gitignore", "/.gitattributes", "/.github", "/rustfmt.toml", "/tests"]
+exclude = [
+    "/.gitignore",
+    "/.gitattributes",
+    "/.github",
+    "/rustfmt.toml",
+    "/tests",
+    "/CHANGELOG.md",
+    "/docs",
+]
 
 [workspace]
 members = ["capi", "wasm"]
 
 [workspace.package]
-version = "5.0.0"
+version = "6.0.0"
 edition = "2021"
 rust-version = "1.81.0"
 authors = ["savannstm <savannstm@gmail.com>"]
@@ -31,12 +39,13 @@ homepage = "https://crates.io/crates/rpgm-asset-decrypter-lib"
 default = ["std"]
 # The Vec-returning `encrypt`/`decrypt` API. Pulls in `alloc`.
 alloc = []
-std = ["alloc", "thiserror/std"]
+std = ["alloc", "serde?/std"]
 serde = ["dep:serde"]
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"], optional = true }
-thiserror = { version = "2.0.21", default-features = false, features = [] }
+serde = { version = "1.0.229", default-features = false, features = [
+    "derive",
+], optional = true }
 
 [dev-dependencies]
 proptest = "1.12.0"
@@ -48,3 +57,24 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# Distributed C libraries: release with `-O2 -g` equivalents (`opt-level = 2`, full debug info).
+[profile.dist]
+inherits = "release"
+opt-level = 2
+debug = 2
+
+[profile.opt]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

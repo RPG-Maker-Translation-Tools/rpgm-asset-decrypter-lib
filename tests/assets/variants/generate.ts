@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-const DIR = new URL(".", import.meta.url).pathname.replace(/^\/(\w:)/, "$1");
+const DIR = import.meta.dirname;
 const RPGM_HEADER = [0x52, 0x50, 0x47, 0x4d, 0x56, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0];
 const DEFAULT_KEY = "d41d8cd98f00b204e9800998ecf8427e";
 

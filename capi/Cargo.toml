@@ -26,7 +26,8 @@ doctest = false
 
 [features]
 default = ["std"]
-std = ["rpgm-asset-decrypter-lib/std"]
+std = []
+# Required by `cargo-c`.
 capi = []
 
 [dependencies]
@@ -34,3 +35,4 @@ rpgm-asset-decrypter-lib = { path = "..", default-features = false }
 
 [dev-dependencies]
 proptest = "1.12.0"
+rpgm-asset-decrypter-lib = { path = ".." }

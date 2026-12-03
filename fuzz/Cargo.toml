@@ -32,5 +32,5 @@ bench = false
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-rpgm-asset-decrypter-lib = { path = "..", features = ["alloc", "std", "serde"] }
+rpgm-asset-decrypter-lib = { path = "..", features = ["alloc", "std"] }
 rpgmasd-capi = { path = "../capi", features = ["std", "capi"] }

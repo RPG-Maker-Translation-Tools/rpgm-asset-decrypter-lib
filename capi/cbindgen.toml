@@ -9,7 +9,7 @@ line_length = 120
 tab_width = 2
 braces = "SameLine"
 no_includes = true
-sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+sys_includes = ["stddef.h", "stdint.h"]
 
 [enum]
 rename_variants = "ScreamingSnakeCase"
